@@ -82,6 +82,12 @@ jobs:
           args=""; for m in $models; do args="$args --model $m"; done
           python -u h/ghr/ghr_drive.py --studio u/studio/backend --out out $args 2>&1 | tee out/driver.log | grep -E '^\[(sysinfo|detection|server_info|studio_auto|ctx_max|model_done|model_err)\]|DRIVER DONE' | cut -c1-3000
           grep -q "DRIVER DONE" out/driver.log
+      - name: Vulkan asset (software / no device)
+        if: ${{ always() && runner.os != 'macOS' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash h/ghr/vk.sh 2>&1 | tee out/vk_step.log
       - name: Upload
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
