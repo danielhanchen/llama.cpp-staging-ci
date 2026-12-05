@@ -1,0 +1,98 @@
+name: ghr
+
+# Unsloth Studio llama.cpp path on GitHub-hosted runners: Studio detection, the Auto launch (real backend,
+# real prebuilt llama-server), a manual arm sweep, max context within RAM, greedy accuracy vs a reference arm.
+
+on:
+  push:
+    branches:
+      - 'ci/ghr3-**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UNSLOTH_SHA: 076c84c8164d5959e607dc76f27dd64220f53b3d
+  LLAMA_TAG: b12966-mix-e49c75f
+  SMALL: "unsloth/Qwen3.5-0.8B-GGUF:UD-Q4_K_XL:s unsloth/Qwen3.5-4B-GGUF:UD-Q4_K_XL:m unsloth/gemma-4-E2B-it-GGUF:UD-Q4_K_XL:m"
+  BIG16: "unsloth/LFM2.5-8B-A1B-GGUF:UD-Q4_K_XL:m unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS:l"
+  BIG7: "unsloth/LFM2.5-8B-A1B-GGUF:UD-Q4_K_XL:l"
+  BIGI: "unsloth/LFM2.5-8B-A1B-GGUF:UD-Q4_K_XL:m"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+  HF_HUB_DISABLE_PROGRESS_BARS: "1"
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { leg: ubuntu-x64, os: ubuntu-latest, big: BIG16 }
+          - { leg: ubuntu-arm, os: ubuntu-24.04-arm, big: BIG16 }
+    name: ${{ matrix.leg }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: h
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch unsloth (studio backend)
+        run: |
+          git init -q u && cd u
+          git remote add origin https://github.com/unslothai/unsloth
+          git fetch -q --depth 1 origin "$UNSLOTH_SHA" && git checkout -q FETCH_HEAD
+          git log -1 --oneline
+      - name: Studio no-torch deps
+        run: |
+          python -m pip install -q --upgrade pip
+          cd u/studio/backend/requirements
+          python -m pip install -r studio.txt > ../../../../out_pip.log 2>&1 || {
+            bad=$( { sed -n 's/.*Failed building wheel for \([^ ]*\).*/\1/p' ../../../../out_pip.log; sed -n 's/.*╰─> \(.*\)$/\1/p' ../../../../out_pip.log | tr ', ' '\n\n'; } | grep -v '^$' | sort -u)
+            echo "$bad" | grep -qi pyarrow && bad="$bad datasets"   # pyarrow (no win-arm64 wheel) comes in through datasets
+            echo "studio.txt failed; wheels that could not build: $bad (retrying without them)"
+            cp studio.txt studio_ghr.txt; for b in $bad; do grep -viE "^$b([<>=!~; ]|$)" studio_ghr.txt > t.txt; mv t.txt studio_ghr.txt; done
+            python -m pip install -r studio_ghr.txt 2>&1 | tail -3; }
+          python -m pip install --no-deps -r no-torch-runtime.txt 2>&1 | tail -3
+          python -m pip list 2>/dev/null | grep -iE '^(psutil|fastapi|pydantic|huggingface|transformers) '
+      - name: Install prebuilt llama.cpp (Studio installer selection)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          python u/studio/install_llama_prebuilt.py --install-dir "$HOME/.unsloth/llama.cpp" \
+            --published-repo unslothai/llama.cpp --published-release-tag "$LLAMA_TAG" --llama-tag latest 2>&1 | tee out/prebuilt_install.log | grep -vE 'Downloading .*%' | tail -40
+          cat "$HOME/.unsloth/llama.cpp/UNSLOTH_PREBUILT_INFO.json" | tee out/prebuilt_info.json | head -40
+          ls "$HOME/.unsloth/llama.cpp/build/bin" 2>/dev/null | head -80 || true
+      - name: Probe
+        run: |
+          models="$SMALL ${{ env[matrix.big] }}"
+          args=""; for m in $models; do args="$args --model $m"; done
+          python -u h/ghr/ghr_drive.py --studio u/studio/backend --out out $args 2>&1 | tee out/driver.log | grep -E '^\[(sysinfo|detection|server_info|studio_auto|ctx_max|model_done|model_err)\]|DRIVER DONE' | cut -c1-3000
+          grep -q "DRIVER DONE" out/driver.log
+      - name: Vulkan asset (software / no device)
+        if: ${{ always() && runner.os != 'macOS' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash h/ghr/vk.sh 2>&1 | tee out/vk_step.log
+      - name: Upload
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghr-${{ matrix.leg }}
+          path: out
+          retention-days: 14
