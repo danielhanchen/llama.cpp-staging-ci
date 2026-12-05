@@ -1,0 +1,74 @@
+From 905b5906ae46c14c615fb019160d1b4eb48aea95 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Sat, 5 Dec 2026 05:46:40 -0800
+Subject: [PATCH 1/3] Studio: size Auto context to RAM on paravirtual Macs
+ pinned to CPU
+
+On an Intel macOS VM (GitHub macos-15-intel, 14 GB) the paravirtual Metal pin rewrites
+Auto to manual/0, and the CPU-only host-RAM sizing skipped any manual placement, so
+Auto launched the native window: Qwen3.8-27B UD-IQ2_XXS at -c 262144 (16.6 GB KV on
+a 14 GB box, 657 s load, 0.6 tok/s), Qwen3.5-4B at 262144 (465 s load). The branch
+now also runs when manual came from the pin, not the caller.
+---
+ studio/backend/core/inference/llama_cpp.py    |  7 ++++-
+ .../test_cpu_auto_context_fits_host_ram.py    | 29 +++++++++++++++++++
+ 2 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 5f213b8c43..833730a8e9 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -31273,7 +31273,12 @@ class LlamaCppBackend:
+ 
+                     elif (
+                         not explicit_ctx
+-                        and gpu_memory_mode != "manual"
++                        # The paravirtual Metal pin rewrites Auto to manual/0 (Intel macOS VMs reach here, not the
++                        # Apple budget branch); without this they launched the native window, unsized to RAM.
++                        and (
++                            gpu_memory_mode != "manual"
++                            or (_paravirtual_cpu_forced and not _caller_owns_budget)
++                        )
+                         and effective_ctx > 0
+                         and (_arch_gate_forced_cpu or self._binary_ships_no_gpu_backend(binary))
+                         and not (_extra_args_device(extra_args, {"--rpc"}) or "").strip()
+diff --git a/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py b/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
+index f7f175b9e4..6f368ec717 100644
+--- a/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
++++ b/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
+@@ -120,3 +120,32 @@ def test_an_empty_gpu_probe_on_a_gpu_build_is_not_sized_against_host_ram(tmp_pat
+         tmp_path, monkeypatch, available_mib = 8 * 1024, cpu_only_build = False, n_ctx = 0
+     )
+     assert ctx == NATIVE
++
++
++# Intel macOS VMs (GitHub macos-15-intel): the paravirtual Metal pin turns Auto into manual/0, and the CPU-only
++# sizing was skipped for "manual", so Auto launched the native 262144 window (27B IQ2: 16.6 GB of KV on a 14 GB
++# runner, 657 s load, 0.6 tok/s).
++def _paravirtual(monkeypatch):
++    import core.inference.llama_cpp as llama_cpp
++    monkeypatch.setattr(llama_cpp, "_metal_device_is_paravirtual", lambda: True)
++
++
++def test_auto_on_a_paravirtual_mac_is_sized_like_any_cpu_host(tmp_path, monkeypatch):
++    _paravirtual(monkeypatch)
++    _backend, ctx = _cpu_load(tmp_path, monkeypatch, available_mib = 64 * 1024, n_ctx = 0)
++    assert ctx == 65536
++
++
++def test_auto_on_a_small_paravirtual_mac_fits_the_kv_cache_in_free_ram(tmp_path, monkeypatch):
++    _paravirtual(monkeypatch)
++    available_mib = 8 * 1024
++    backend, ctx = _cpu_load(tmp_path, monkeypatch, available_mib = available_mib, n_ctx = 0)
++    assert _FIT_MIN_CTX <= ctx < 65536
++    need = WEIGHTS + COMPUTE + backend._estimate_kv_cache_bytes(ctx)
++    assert need <= (available_mib - _HOST_RAM_HEADROOM_MIB) * MIB
++
++
++def test_an_explicit_context_on_a_paravirtual_mac_is_launched_as_asked(tmp_path, monkeypatch):
++    _paravirtual(monkeypatch)
++    _backend, ctx = _cpu_load(tmp_path, monkeypatch, available_mib = 8 * 1024, n_ctx = 131072)
++    assert ctx == 131072
+-- 
+2.43.0
+

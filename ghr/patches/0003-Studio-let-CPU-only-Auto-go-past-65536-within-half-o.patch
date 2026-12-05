@@ -1,0 +1,194 @@
+From bb49f7457e17aef735fd2d46ff0a0b12d007a7b8 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Sat, 5 Dec 2026 06:24:58 -0800
+Subject: [PATCH 3/3] Studio: let CPU-only Auto go past 65536 within half of
+ RAM
+
+The CPU-only Auto cap of 65536 held small models far below their native window
+on roomy hosts (Qwen3.5-0.8B at 262144 needs about 3 GB of KV on a 16 GB runner).
+When the old result is the full 65536 and the native window is larger, Auto now
+re-fits the native window into min(free RAM - headroom, half of the RAM this
+process may charge) and keeps the larger of the two, so it never goes below the
+old floor. A 16 GB host with a 4B model whose 65536 KV fills half of RAM is
+unchanged.
+---
+ studio/backend/core/inference/llama_cpp.py    | 65 +++++++++++++------
+ .../test_cpu_auto_context_fits_host_ram.py    | 43 +++++++++++-
+ 2 files changed, 86 insertions(+), 22 deletions(-)
+
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index f86078d09f..5e4f836de0 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -4438,6 +4438,10 @@ _SPILLED_MOE_CTX_SHARE = 0.25
+ # Auto context on unified memory; 65536 is the floor unsloth start agents need.
+ _APPLE_AUTO_CTX = 65536
+ 
++# CPU-only Auto may go past _APPLE_AUTO_CTX toward the native window while weights + KV + compute stay
++# within this share of total RAM (the rest is the OS, the prompt cache and other apps).
++_CPU_AUTO_RAM_SHARE = 0.5
++
+ # Must stay >= fit search floor or the Auto re-check flips --fit off (test pins it). amd-smi vs HIP VRAM totals differing over 10% are different scopes.
+ _AMD_SMI_TOTAL_TOLERANCE = 0.10
+ 
+@@ -31375,6 +31379,7 @@ class LlamaCppBackend:
+                     ):
+                         # -c is emitted, so --fit cannot shrink it to host RAM. An empty probe is not
+                         # CPU-only (SYCL is never probed), and --rpc places KV on remote devices.
++                        _cpu_native_ctx = effective_ctx
+                         effective_ctx = min(
+                             effective_ctx,
+                             _APPLE_AUTO_CTX if self._can_estimate_kv() else _FIT_MIN_CTX,
+@@ -31382,28 +31387,50 @@ class LlamaCppBackend:
+                         _host_avail_mib = self._available_system_memory_mib()
+                         if _host_avail_mib is not None:
+                             _host_budget_mib = _host_avail_mib - _HOST_RAM_HEADROOM_MIB
+-                            effective_ctx = self._fit_context_to_vram(
+-                                effective_ctx,
+-                                _host_budget_mib,
+-                                model_size_fit,
+-                                cache_type_kv,
+-                                min_ctx = _FIT_MIN_CTX,
+-                                swa_full = swa_full,
+-                                n_parallel = n_parallel,
+-                                kv_unified = planned_kv_unified,
+-                                n_ubatch = _effective_ubatch,
+-                                flash_attn = planned_flash_attn,
+-                                mtp_engaged = _mtp_reserves_gpu,
+-                                mtp_overhead_fn = mtp_overhead_fn,
+-                                compute_ctx_bytes_fn = _cc_bytes,
+-                                budget_frac = 1.0,
+-                                pooled = True,
+-                                total_mib = None,
+-                                ctx_checkpoints = _fit_ctx_checkpoints,
+-                            )
++
++                            def _fit_host(ctx, budget_mib):
++                                return self._fit_context_to_vram(
++                                    ctx,
++                                    budget_mib,
++                                    model_size_fit,
++                                    cache_type_kv,
++                                    min_ctx = _FIT_MIN_CTX,
++                                    swa_full = swa_full,
++                                    n_parallel = n_parallel,
++                                    kv_unified = planned_kv_unified,
++                                    n_ubatch = _effective_ubatch,
++                                    flash_attn = planned_flash_attn,
++                                    mtp_engaged = _mtp_reserves_gpu,
++                                    mtp_overhead_fn = mtp_overhead_fn,
++                                    compute_ctx_bytes_fn = _cc_bytes,
++                                    budget_frac = 1.0,
++                                    pooled = True,
++                                    total_mib = None,
++                                    ctx_checkpoints = _fit_ctx_checkpoints,
++                                )
++
++                            effective_ctx = _fit_host(effective_ctx, _host_budget_mib)
+                             # Weights over budget come back unfitted at the requested size.
+                             if model_size_fit >= _host_budget_mib * 1024 * 1024:
+                                 effective_ctx = min(effective_ctx, _FIT_MIN_CTX)
++                            # Past the 65536 floor only while weights + KV + compute stay inside a share
++                            # of total RAM: small models get their native window (Qwen3.5-0.8B 262144 is
++                            # 3 GB of KV on a 16 GB runner), large ones keep the floor fitted above.
++                            _host_total_mib = self._host_memory_capacity_mib()
++                            if (
++                                self._can_estimate_kv()
++                                and _cpu_native_ctx > effective_ctx
++                                and effective_ctx >= _APPLE_AUTO_CTX
++                                and _host_total_mib
++                            ):
++                                _share_budget_mib = min(
++                                    _host_budget_mib, int(_host_total_mib * _CPU_AUTO_RAM_SHARE)
++                                )
++                                if model_size_fit < _share_budget_mib * 1024 * 1024:
++                                    effective_ctx = max(
++                                        effective_ctx,
++                                        _fit_host(_cpu_native_ctx, _share_budget_mib),
++                                    )
+ 
+                     # Prefer fewer serving slots on GPU over --fit on offload: extra --parallel
+                     # slots past the pin budget make llama-server offload layers to host, collapsing
+diff --git a/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py b/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
+index e980b4f08f..4a5655b823 100644
+--- a/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
++++ b/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
+@@ -47,8 +47,14 @@ def _cpu_load(
+     native = NATIVE,
+     cpu_only_build = True,
+     vulkan_lists_no_gpu = False,
++    total_mib = None,
+     **load_kwargs,
+ ):
++    monkeypatch.setattr(
++        LlamaCppBackend,
++        "_host_memory_capacity_mib",
++        staticmethod(lambda: total_mib if total_mib is not None else available_mib),
++    )
+     monkeypatch.setattr(
+         LlamaCppBackend,
+         "_binary_ships_no_gpu_backend",
+@@ -76,10 +82,38 @@ def _cpu_load(
+ 
+ 
+ def test_auto_on_a_roomy_cpu_host_does_not_reserve_the_whole_native_window(tmp_path, monkeypatch):
+-    _backend, ctx = _cpu_load(tmp_path, monkeypatch, available_mib = 64 * 1024, n_ctx = 0)
++    # 36 GB of KV at the native 262144 against a 32 GB share of 64 GB: past the 65536 floor, short of native.
++    backend, ctx = _cpu_load(tmp_path, monkeypatch, available_mib = 64 * 1024, n_ctx = 0)
++    assert 65536 < ctx < NATIVE
++    need = WEIGHTS + COMPUTE + backend._estimate_kv_cache_bytes(ctx)
++    assert need <= 32 * 1024 * MIB
++
++
++def test_auto_on_a_16gb_cpu_host_keeps_the_65536_floor(tmp_path, monkeypatch):
++    # Weights + KV at 65536 (about 12 GB) already exceed half of 16 GB: no raise, the floor fitted to free RAM.
++    _backend, ctx = _cpu_load(
++        tmp_path, monkeypatch, available_mib = 15 * 1024, total_mib = 16 * 1024, n_ctx = 0
++    )
+     assert ctx == 65536
+ 
+ 
++def test_auto_on_a_large_cpu_host_gets_the_native_window(tmp_path, monkeypatch):
++    _backend, ctx = _cpu_load(
++        tmp_path, monkeypatch, available_mib = 120 * 1024, total_mib = 128 * 1024, n_ctx = 0
++    )
++    assert ctx == NATIVE
++
++
++def test_the_raise_never_goes_below_the_old_floor_on_a_busy_host(tmp_path, monkeypatch):
++    # Little free RAM on a big box: the share is not the binding limit, free RAM is.
++    backend, ctx = _cpu_load(
++        tmp_path, monkeypatch, available_mib = 20 * 1024, total_mib = 256 * 1024, n_ctx = 0
++    )
++    assert ctx >= 65536
++    need = WEIGHTS + COMPUTE + backend._estimate_kv_cache_bytes(ctx)
++    assert need <= (20 * 1024 - _HOST_RAM_HEADROOM_MIB) * MIB
++
++
+ def test_auto_on_a_small_cpu_host_fits_the_kv_cache_in_free_ram(tmp_path, monkeypatch):
+     available_mib = 8 * 1024
+     backend, ctx = _cpu_load(tmp_path, monkeypatch, available_mib = available_mib, n_ctx = 0)
+@@ -139,7 +173,9 @@ def _paravirtual(monkeypatch):
+ 
+ def test_auto_on_a_paravirtual_mac_is_sized_like_any_cpu_host(tmp_path, monkeypatch):
+     _paravirtual(monkeypatch)
+-    _backend, ctx = _cpu_load(tmp_path, monkeypatch, available_mib = 64 * 1024, n_ctx = 0)
++    _backend, ctx = _cpu_load(
++        tmp_path, monkeypatch, available_mib = 15 * 1024, total_mib = 16 * 1024, n_ctx = 0
++    )
+     assert ctx == 65536
+ 
+ 
+@@ -164,7 +200,8 @@ def test_a_vulkan_build_that_lists_no_hardware_gpu_is_sized_like_a_cpu_host(tmp_
+     _backend, ctx = _cpu_load(
+         tmp_path,
+         monkeypatch,
+-        available_mib = 64 * 1024,
++        available_mib = 15 * 1024,
++        total_mib = 16 * 1024,
+         cpu_only_build = False,
+         vulkan_lists_no_gpu = True,
+         n_ctx = 0,
+-- 
+2.43.0
+

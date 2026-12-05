@@ -1,0 +1,102 @@
+name: ghr-ab
+
+# Base (unsloth main) vs head (main + studio-ghrunner-fixes patches) Studio Auto on the same runner:
+# Auto argv, load, greedy bench x3 (A/A inside each arm), and the Vulkan build with no / software device.
+
+on:
+  push:
+    branches:
+      - 'ci/ghrab-**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UNSLOTH_SHA: 076c84c8164d5959e607dc76f27dd64220f53b3d
+  LLAMA_TAG: b12966-mix-e49c75f
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+  HF_HUB_DISABLE_PROGRESS_BARS: "1"
+
+jobs:
+  ab:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { leg: mac15-intel, os: macos-15-intel, models: "unsloth/Qwen3.5-0.8B-GGUF:UD-Q4_K_XL:l unsloth/Qwen3.5-4B-GGUF:UD-Q4_K_XL:l unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS:l" }
+          - { leg: ubuntu-x64, os: ubuntu-latest, models: "unsloth/Qwen3.5-0.8B-GGUF:UD-Q4_K_XL:l unsloth/Qwen3.5-4B-GGUF:UD-Q4_K_XL:l unsloth/gemma-4-E2B-it-GGUF:UD-Q4_K_XL:l" }
+          - { leg: windows-x64, os: windows-latest, models: "unsloth/Qwen3.5-0.8B-GGUF:UD-Q4_K_XL:l unsloth/gemma-4-E2B-it-GGUF:UD-Q4_K_XL:l" }
+          - { leg: mac15-arm, os: macos-15, models: "unsloth/Qwen3.5-0.8B-GGUF:UD-Q4_K_XL:l unsloth/Qwen3.5-4B-GGUF:UD-Q4_K_XL:l" }
+    name: ${{ matrix.leg }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: h
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch unsloth base + head
+        run: |
+          git init -q base && cd base
+          git remote add origin https://github.com/unslothai/unsloth
+          git fetch -q --depth 1 origin "$UNSLOTH_SHA" && git checkout -q FETCH_HEAD
+          cd .. && cp -r base head && cd head
+          git -c user.name=ci -c user.email=ci@example.com am -q ../h/ghr/patches/*.patch
+          git log --oneline -4
+      - name: Studio no-torch deps
+        run: |
+          python -m pip install -q --upgrade pip
+          cd base/studio/backend/requirements
+          python -m pip install -r studio.txt 2>&1 | tail -2
+          python -m pip install --no-deps -r no-torch-runtime.txt 2>&1 | tail -2
+      - name: Install prebuilt llama.cpp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          python base/studio/install_llama_prebuilt.py --install-dir "$HOME/.unsloth/llama.cpp" \
+            --published-repo unslothai/llama.cpp --published-release-tag "$LLAMA_TAG" --llama-tag latest > out/prebuilt_install.log 2>&1
+          echo "rc=$?"; head -c 400 "$HOME/.unsloth/llama.cpp/UNSLOTH_PREBUILT_INFO.json"
+      - name: A/B Studio Auto (CPU build)
+        run: |
+          args=""; for m in ${{ matrix.models }}; do args="$args --model $m"; done
+          for round in 1 2; do for arm in base head; do
+            python -u h/ghr/ghr_drive.py --studio $arm/studio/backend --out out/cpu_${arm}_r$round --rounds 3 --only auto --keep-models $args > out/cpu_${arm}_r$round.log 2>&1
+            echo "[$arm r$round] rc=$?"; grep -E '^\[studio_auto\]' out/cpu_${arm}_r$round.log | cut -c1-400
+          done; done
+      - name: A/B Studio Auto (Vulkan build, no device / llvmpipe)
+        if: ${{ runner.os != 'macOS' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python base/studio/install_llama_prebuilt.py --install-dir "$HOME/vk" --published-repo unslothai/llama.cpp \
+            --published-release-tag "$LLAMA_TAG" --llama-tag latest --llama-backend vulkan > out/install_vk.log 2>&1; echo "vk rc=$?"
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq mesa-vulkan-drivers vulkan-tools >/dev/null 2>&1; vulkaninfo --summary 2>&1 | grep -E 'deviceName|deviceType'; fi
+          SRV=""; for c in build/bin/Release/llama-server.exe build/bin/llama-server.exe llama-server.exe build/bin/llama-server llama-server; do [ -e "$HOME/vk/$c" ] && { SRV="$HOME/vk/$c"; break; }; done
+          "$SRV" --list-devices 2>&1 | tail -4
+          for arm in base head; do
+            LLAMA_SERVER_PATH="$SRV" python -u h/ghr/ghr_drive.py --studio $arm/studio/backend --out out/vk_$arm --rounds 3 --only auto \
+              --model unsloth/Qwen3.5-0.8B-GGUF:UD-Q4_K_XL:l --model unsloth/Qwen3.5-4B-GGUF:UD-Q4_K_XL:l > out/vk_$arm.log 2>&1
+            echo "[vk $arm] rc=$?"; grep -E '^\[studio_auto\]' out/vk_$arm.log | cut -c1-400
+          done
+      - name: Upload
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghrab-${{ matrix.leg }}
+          path: out
+          retention-days: 14

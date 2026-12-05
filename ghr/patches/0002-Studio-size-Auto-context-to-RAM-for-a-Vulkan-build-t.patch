@@ -1,0 +1,278 @@
+From 3b5535c1104a4c977643341e9e0bcd71d28b45a5 Mon Sep 17 00:00:00 2001
+From: Daniel Han <danielhanchen@gmail.com>
+Date: Sat, 5 Dec 2026 05:57:30 -0800
+Subject: [PATCH 2/3] Studio: size Auto context to RAM for a Vulkan build that
+ lists no hardware GPU
+
+On a GPU-less box running the Vulkan prebuilt (no Vulkan device, or Mesa llvmpipe
+only), Auto launched the native window unsized (-c 262144 on GitHub ubuntu / windows
+runners) while the CPU build of the same release launched 65536 fitted to RAM. When
+Vulkan is the build's only GPU backend and --list-devices ran cleanly and named no
+hardware GPU, Auto now sizes like a CPU host. A failed or unreadable probe, another
+GPU backend, GGML_BACKEND_PATH or GGML_VK_VISIBLE_DEVICES keep the unsized launch,
+so a transient probe failure on a real GPU is unchanged (#16689 test kept).
+---
+ studio/backend/core/inference/llama_cpp.py    |  91 +++++++++++++-
+ .../test_cpu_auto_context_fits_host_ram.py    | 112 ++++++++++++++++++
+ 2 files changed, 202 insertions(+), 1 deletion(-)
+
+diff --git a/studio/backend/core/inference/llama_cpp.py b/studio/backend/core/inference/llama_cpp.py
+index 833730a8e9..f86078d09f 100644
+--- a/studio/backend/core/inference/llama_cpp.py
++++ b/studio/backend/core/inference/llama_cpp.py
+@@ -9150,6 +9150,35 @@ def _parse_listed_devices(text: Optional[str]) -> Optional[list[str]]:
+     return devices
+ 
+ 
++# Software rasterizers llama.cpp's Vulkan backend may list; never a GPU for Auto sizing.
++_SOFTWARE_GPU_NAME_RE = re.compile(
++    r"llvmpipe|lavapipe|swiftshader|microsoft basic render", re.IGNORECASE
++)
++_LISTED_DEVICE_ROW_RE = re.compile(r"^\s+(\S+):\s*(.*)$")
++
++
++def _listed_device_rows(text: Optional[str]) -> Optional[list[tuple[str, str]]]:
++    """(id, description) rows under the --list-devices header; None without the header (no evidence)."""
++    if not text:
++        return None
++    lines = text.splitlines()
++    for index, line in enumerate(lines):
++        if line.strip() == _LIST_DEVICES_HEADER:
++            break
++    else:
++        return None
++    rows = []
++    for line in lines[index + 1 :]:
++        if not line.strip():
++            continue
++        if not line[:1].isspace():
++            break
++        match = _LISTED_DEVICE_ROW_RE.match(line)
++        if match:
++            rows.append((match.group(1), match.group(2)))
++    return rows
++
++
+ # Exact or versioned soname: a prefix match also hit 'ggml-cuda.dll.disabled'.
+ _GGML_GPU_BACKEND_RE = re.compile(
+     r"^(?:lib)?ggml-(?:cann|cuda|hip|metal|musa|opencl|sycl|virtgpu|vulkan)"
+@@ -17043,6 +17072,60 @@ class LlamaCppBackend:
+     _ARGV_MODEL = frozenset({"-m", "--model"})
+     _ARGV_RPC = frozenset({"--rpc"})
+ 
++    # Vulkan-only builds whose --list-devices ran and named no hardware GPU, keyed by binary stamp.
++    _vulkan_no_gpu_verdicts: dict[str, tuple] = {}
++
++    @staticmethod
++    def _vulkan_only_build_lists_no_gpu(
++        binary: Optional[str] = None, env: Optional[Mapping[str, str]] = None
++    ) -> bool:
++        """True when Vulkan is the build's only GPU backend and --list-devices ran cleanly and named no hardware GPU (none, or a software rasterizer): a CPU host for Auto sizing. A failed or unreadable probe, another GPU backend, or GGML_BACKEND_PATH / GGML_VK_VISIBLE_DEVICES answer False, so a transient probe failure on a real GPU keeps the unsized launch."""
++        binary = binary or LlamaCppBackend._find_llama_server_binary()
++        if not binary:
++            return False
++        source = os.environ if env is None else env
++        if any(
++            str(source.get(k, "") or "").strip()
++            for k in ("GGML_BACKEND_PATH", "GGML_VK_VISIBLE_DEVICES")
++        ):
++            return False
++        try:
++            resolved = _resolve_llama_binary(binary)
++            files = tuple(path.name for path in resolved.parent.iterdir() if path.is_file())
++        except OSError:
++            return False
++        gpu_libs = [name for name in files if _GGML_GPU_BACKEND_RE.match(name)]
++        if not gpu_libs or any("vulkan" not in name.lower() for name in gpu_libs):
++            return False
++        key = str(resolved)
++        stamp = LlamaCppBackend._binary_stamp(resolved)
++        cached = LlamaCppBackend._vulkan_no_gpu_verdicts.get(key)
++        if cached is not None and stamp and cached[0] == stamp:
++            return cached[1]
++        verdict = False
++        try:
++            result = subprocess.run(
++                [binary, "--list-devices"],
++                capture_output = True,
++                encoding = "utf-8",
++                errors = "replace",
++                timeout = 30,
++                env = utf8_child_env(dict(source)),
++                **_windows_hidden_subprocess_kwargs(),
++            )
++        except Exception as e:
++            logger.debug(f"llama-server --list-devices failed: {e}")
++            return False
++        rows = _listed_device_rows(result.stdout) if result.returncode == 0 else None
++        if rows is not None:
++            verdict = not any(
++                ident.lower().startswith("vulkan") and not _SOFTWARE_GPU_NAME_RE.search(name)
++                for ident, name in rows
++            )
++        if stamp and rows is not None:
++            LlamaCppBackend._vulkan_no_gpu_verdicts[key] = (stamp, verdict)
++        return verdict
++
+     @staticmethod
+     def _binary_ships_no_gpu_backend(
+         binary: Optional[str] = None, env: Optional[Mapping[str, str]] = None
+@@ -31280,7 +31363,13 @@ class LlamaCppBackend:
+                             or (_paravirtual_cpu_forced and not _caller_owns_budget)
+                         )
+                         and effective_ctx > 0
+-                        and (_arch_gate_forced_cpu or self._binary_ships_no_gpu_backend(binary))
++                        and (
++                            _arch_gate_forced_cpu
++                            or self._binary_ships_no_gpu_backend(binary)
++                            # A Vulkan build on a box whose Vulkan lists no hardware GPU (none, or llvmpipe)
++                            # is a CPU host: it launched the native window unsized (GitHub runners, 262144).
++                            or self._vulkan_only_build_lists_no_gpu(binary)
++                        )
+                         and not (_extra_args_device(extra_args, {"--rpc"}) or "").strip()
+                         and not str(os.environ.get("LLAMA_ARG_RPC", "")).strip()
+                     ):
+diff --git a/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py b/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
+index 6f368ec717..e980b4f08f 100644
+--- a/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
++++ b/studio/backend/tests/test_cpu_auto_context_fits_host_ram.py
+@@ -46,6 +46,7 @@ def _cpu_load(
+     available_mib,
+     native = NATIVE,
+     cpu_only_build = True,
++    vulkan_lists_no_gpu = False,
+     **load_kwargs,
+ ):
+     monkeypatch.setattr(
+@@ -53,6 +54,11 @@ def _cpu_load(
+         "_binary_ships_no_gpu_backend",
+         staticmethod(lambda *_a, **_kw: cpu_only_build),
+     )
++    monkeypatch.setattr(
++        LlamaCppBackend,
++        "_vulkan_only_build_lists_no_gpu",
++        staticmethod(lambda *_a, **_kw: vulkan_lists_no_gpu),
++    )
+     monkeypatch.setattr(
+         LlamaCppBackend, "_apple_metal_memory_budget_bytes", staticmethod(lambda: 0)
+     )
+@@ -116,6 +122,7 @@ def test_rpc_offload_is_not_sized_against_coordinator_ram(tmp_path, monkeypatch,
+ 
+ 
+ def test_an_empty_gpu_probe_on_a_gpu_build_is_not_sized_against_host_ram(tmp_path, monkeypatch):
++    # A failed / unreadable probe, or a non-Vulkan GPU build (SYCL is never probed): keep the unsized launch.
+     _backend, ctx = _cpu_load(
+         tmp_path, monkeypatch, available_mib = 8 * 1024, cpu_only_build = False, n_ctx = 0
+     )
+@@ -149,3 +156,108 @@ def test_an_explicit_context_on_a_paravirtual_mac_is_launched_as_asked(tmp_path,
+     _paravirtual(monkeypatch)
+     _backend, ctx = _cpu_load(tmp_path, monkeypatch, available_mib = 8 * 1024, n_ctx = 131072)
+     assert ctx == 131072
++
++
++# GitHub runners: the Vulkan build on a box with no GPU (or Mesa llvmpipe only) launched -c 262144 unsized,
++# where the CPU build of the same release launched 65536 fitted to RAM.
++def test_a_vulkan_build_that_lists_no_hardware_gpu_is_sized_like_a_cpu_host(tmp_path, monkeypatch):
++    _backend, ctx = _cpu_load(
++        tmp_path,
++        monkeypatch,
++        available_mib = 64 * 1024,
++        cpu_only_build = False,
++        vulkan_lists_no_gpu = True,
++        n_ctx = 0,
++    )
++    assert ctx == 65536
++
++
++def test_a_small_vulkan_host_with_no_gpu_fits_the_kv_cache_in_free_ram(tmp_path, monkeypatch):
++    available_mib = 8 * 1024
++    backend, ctx = _cpu_load(
++        tmp_path,
++        monkeypatch,
++        available_mib = available_mib,
++        cpu_only_build = False,
++        vulkan_lists_no_gpu = True,
++        n_ctx = 0,
++    )
++    assert _FIT_MIN_CTX <= ctx < 65536
++    need = WEIGHTS + COMPUTE + backend._estimate_kv_cache_bytes(ctx)
++    assert need <= (available_mib - _HOST_RAM_HEADROOM_MIB) * MIB
++
++
++class _Ran:
++    def __init__(self, returncode, stdout):
++        self.returncode = returncode
++        self.stdout = stdout
++        self.stderr = ""
++
++
++def _vulkan_build(tmp_path, libs = ("libggml-base.so", "libggml-cpu-x64.so", "libggml-vulkan.so")):
++    binary = tmp_path / "llama-server"
++    binary.write_text("")
++    for name in libs:
++        (tmp_path / name).write_text("")
++    return str(binary)
++
++
++_HW = "Available devices:\n  Vulkan0: AMD Radeon 840M Graphics (RADV GFX1152) (15872 MiB, 15000 MiB free)\n"
++_LVP = (
++    "Available devices:\n  Vulkan0: llvmpipe (LLVM 20.1.2, 128 bits) (15941 MiB, 15941 MiB free)\n"
++)
++_NONE = "load_backend: loaded Vulkan backend\nAvailable devices:\n  (none)\n"
++
++
++@pytest.mark.parametrize(
++    "ran, verdict",
++    [
++        (_Ran(0, _NONE), True),
++        (_Ran(0, _LVP), True),
++        (_Ran(0, _HW), False),
++        (_Ran(1, ""), False),  # probe failed: maybe a real GPU, keep the unsized launch
++        (_Ran(0, "ggml_vulkan: error\n"), False),  # no header: no evidence
++        (OSError("boom"), False),
++    ],
++    ids = ["none", "llvmpipe", "hardware", "rc1", "no-header", "raised"],
++)
++def test_the_vulkan_no_gpu_probe(tmp_path, monkeypatch, ran, verdict):
++    import core.inference.llama_cpp as llama_cpp
++
++    monkeypatch.setattr(LlamaCppBackend, "_vulkan_no_gpu_verdicts", {})
++    monkeypatch.delenv("GGML_VK_VISIBLE_DEVICES", raising = False)
++    monkeypatch.delenv("GGML_BACKEND_PATH", raising = False)
++
++    def fake_run(*_a, **_kw):
++        if isinstance(ran, Exception):
++            raise ran
++        return ran
++
++    monkeypatch.setattr(llama_cpp.subprocess, "run", fake_run)
++    assert LlamaCppBackend._vulkan_only_build_lists_no_gpu(_vulkan_build(tmp_path)) is verdict
++
++
++@pytest.mark.parametrize(
++    "libs, env",
++    [
++        (("libggml-cpu-x64.so", "libggml-vulkan.so", "libggml-cuda.so"), {}),
++        (("libggml-cpu-x64.so",), {}),
++        (("libggml-cpu-x64.so", "libggml-vulkan.so"), {"GGML_VK_VISIBLE_DEVICES": "1"}),
++    ],
++    ids = ["also-cuda", "cpu-only", "vk-mask"],
++)
++def test_the_vulkan_no_gpu_probe_only_answers_for_a_vulkan_only_build(
++    tmp_path, monkeypatch, libs, env
++):
++    import core.inference.llama_cpp as llama_cpp
++
++    monkeypatch.setattr(LlamaCppBackend, "_vulkan_no_gpu_verdicts", {})
++    calls = []
++    monkeypatch.setattr(
++        llama_cpp.subprocess, "run", lambda *a, **k: calls.append(a) or _Ran(0, _NONE)
++    )
++    assert (
++        LlamaCppBackend._vulkan_only_build_lists_no_gpu(_vulkan_build(tmp_path, libs), env = env)
++        is False
++    )
++    assert calls == []
+-- 
+2.43.0
+
