@@ -22,6 +22,7 @@ env:
   SMALL: "unsloth/Qwen3.5-0.8B-GGUF:UD-Q4_K_XL:s unsloth/Qwen3.5-4B-GGUF:UD-Q4_K_XL:m unsloth/gemma-4-E2B-it-GGUF:UD-Q4_K_XL:m"
   BIG16: "unsloth/LFM2.5-8B-A1B-GGUF:UD-Q4_K_XL:m unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS:l"
   BIG7: "unsloth/LFM2.5-8B-A1B-GGUF:UD-Q4_K_XL:l"
+  BIGI: "unsloth/LFM2.5-8B-A1B-GGUF:UD-Q4_K_XL:m"
   PYTHONUTF8: "1"
   PYTHONIOENCODING: utf-8
   HF_HUB_DISABLE_PROGRESS_BARS: "1"
@@ -38,7 +39,7 @@ jobs:
           - { leg: windows-arm, os: windows-11-arm, big: BIG16 }
           - { leg: mac15-arm, os: macos-15, big: BIG7 }
           - { leg: mac26-arm, os: macos-26, big: BIG7 }
-          - { leg: mac15-intel, os: macos-15-intel, big: BIG16 }
+          - { leg: mac15-intel, os: macos-15-intel, big: BIGI }
     name: ${{ matrix.leg }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 330
@@ -63,7 +64,12 @@ jobs:
         run: |
           python -m pip install -q --upgrade pip
           cd u/studio/backend/requirements
-          python -m pip install -r studio.txt 2>&1 | tail -3
+          python -m pip install -r studio.txt > ../../../../out_pip.log 2>&1 || {
+            bad=$( { sed -n 's/.*Failed building wheel for \([^ ]*\).*/\1/p' ../../../../out_pip.log; sed -n 's/.*╰─> \(.*\)$/\1/p' ../../../../out_pip.log | tr ', ' '\n\n'; } | grep -v '^$' | sort -u)
+            echo "$bad" | grep -qi pyarrow && bad="$bad datasets"   # pyarrow (no win-arm64 wheel) comes in through datasets
+            echo "studio.txt failed; wheels that could not build: $bad (retrying without them)"
+            cp studio.txt studio_ghr.txt; for b in $bad; do grep -viE "^$b([<>=!~; ]|$)" studio_ghr.txt > t.txt; mv t.txt studio_ghr.txt; done
+            python -m pip install -r studio_ghr.txt 2>&1 | tail -3; }
           python -m pip install --no-deps -r no-torch-runtime.txt 2>&1 | tail -3
           python -m pip list 2>/dev/null | grep -iE '^(psutil|fastapi|pydantic|huggingface|transformers) '
       - name: Install prebuilt llama.cpp (Studio installer selection)

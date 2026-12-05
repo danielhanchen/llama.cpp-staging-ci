@@ -96,6 +96,7 @@ emit("detection", **det)
 from core.inference import llama_cpp as L
 
 LS = os.environ.get("LLAMA_SERVER_PATH")
+HAS_DEV = False
 if not LS:
     home = os.path.expanduser("~/.unsloth/llama.cpp")
     for c in ("build/bin/Release/llama-server.exe", "build/bin/llama-server.exe", "llama-server.exe", "build/bin/llama-server", "llama-server"):
@@ -106,6 +107,8 @@ try:
     v = subprocess.run([LS, "--version"], capture_output=True, text=True, timeout=120)
     dv = subprocess.run([LS, "--list-devices"], capture_output=True, text=True, timeout=120)
     emit("server_info", version=(v.stdout + v.stderr)[-800:], devices=(dv.stdout + dv.stderr)[-1500:])
+    _d = (dv.stdout or "").split("Available devices:")[-1]
+    HAS_DEV = any(l.strip() and "(none)" not in l and not l.strip().startswith("BLAS") for l in _d.splitlines())
 except Exception as e:
     emit("server_info", err=repr(e))
 
@@ -168,7 +171,7 @@ ALIASES = {
     "threads": ["-t", "--threads"], "tb": ["-tb", "--threads-batch"], "fa": ["-fa", "--flash-attn"],
     "ctk": ["-ctk", "--cache-type-k"], "ctv": ["-ctv", "--cache-type-v"], "ub": ["-ub", "--ubatch-size"],
     "b": ["-b", "--batch-size"], "c": ["-c", "--ctx-size"], "ngl": ["-ngl", "--gpu-layers", "--n-gpu-layers"],
-    "np": ["-np", "--parallel"], "port": ["--port"], "host": ["--host"], "key": ["--api-key"],
+    "np": ["-np", "--parallel"], "port": ["--port"], "host": ["--host"], "key": ["--api-key"], "keyfile": ["--api-key-file"],
     "device": ["-dev", "--device"], "fit": ["--fit", "-fit"],
 }
 BOOL = {"mmap": ["--mmap", "--no-mmap"], "mlock": ["--mlock"]}
@@ -201,7 +204,7 @@ def setmmap(argv, on):
 
 def launch(argv, tag, timeout=900):
     port = free_port()
-    argv = setf(setf(setf(list(argv), "port", port), "host", "127.0.0.1"), "key", None)
+    argv = setf(setf(setf(setf(list(argv), "port", port), "host", "127.0.0.1"), "key", None), "keyfile", None)
     logp = os.path.join(LOGDIR, f"{tag}.log")
     fh = open(logp, "w", encoding="utf-8", errors="replace")
     t0 = time.time()
@@ -376,8 +379,13 @@ def run_model(spec):
                 if u != ub:
                     arms[f"ub{u}"] = setf(setf(base, "ub", u), "b", max(int(u), int(getf(base, "b") or 2048)))
             arms["np1"] = setf(base, "np", 1)
+        if getf(base, "device") == "none" and HAS_DEV:
+            g = setf(setf(base, "device", None), "ngl", 99)
+            arms["gpu_on"] = g
+            arms["gpu_on_fit"] = setf(setf(setf(base, "device", None), "ngl", None), "fit", "on")
         if T["arms"] == "min":
-            arms = {"auto": base, "auto_b": base, "ref": ref}
+            keep = {k: arms[k] for k in ("gpu_on", "gpu_on_fit") if k in arms}
+            arms = {"auto": base, "auto_b": base, "ref": ref, **keep}
             if ngl not in (None, "0") or getf(base, "device"):
                 arms["cpu_only"] = setf(setf(base, "ngl", 0), "device", "none")
             else:
